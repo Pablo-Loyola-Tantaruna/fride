@@ -399,3 +399,113 @@ func TestPanelsStayInTheirBucket(t *testing.T) {
 		t.Errorf("the engine was asked %q", asked)
 	}
 }
+
+// The new-bucket form sends a title, not an id. Titles without ASCII letters
+// still need a safe, unoccupied folder id, and the title must survive on disk.
+func TestCreateBucketsWithUnicodeTitles(t *testing.T) {
+	s := front(t, webEngines{}, "bucket-2:here", "work:here")
+	h := http.HandlerFunc(s.handleBuckets)
+	create := func(title, id, query string) *httptest.ResponseRecorder {
+		t.Helper()
+		input := map[string]any{
+			"title": title, "runs_in": "here",
+			"commit": map[string]string{"name": "Jane", "email": "jane@example.com"},
+		}
+		if id != "" {
+			input["id"] = id
+		}
+		body, err := json.Marshal(input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return do(t, h, "POST", "/api/buckets"+query, string(body))
+	}
+	if w := create("日本語", "", "?check=1"); w.Code != 200 {
+		t.Errorf("check: %d %s", w.Code, w.Body)
+	}
+	if _, err := s.buckets.m.Get("bucket"); err == nil {
+		t.Fatal("check created a bucket")
+	}
+	for _, tt := range []struct {
+		name, title, id, want string
+	}{
+		{"Japanese", "日本語", "", "bucket"},
+		{"Cyrillic", "Мой проект", "", "bucket-3"},
+		{"CJK title at maximum", strings.Repeat("日", 60), "", "bucket-4"},
+		{"emoji title at maximum", strings.Repeat("🙂", 60), "", "bucket-5"},
+		{"numeric title", "42", "", "bucket-6"},
+		{"ASCII collision", "Work", "", "work-2"},
+		{"reserved default collision", "Default", "", "default-2"},
+		{"explicit ASCII id", "日本語", "manual", "manual"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			w := create(tt.title, tt.id, "")
+			if w.Code != 201 {
+				t.Fatalf("create: %d %s", w.Code, w.Body)
+			}
+			var v bucketView
+			if err := json.Unmarshal(w.Body.Bytes(), &v); err != nil {
+				t.Fatal(err)
+			}
+			if v.ID != tt.want || !bucket.ValidID(v.ID) || v.Title != tt.title || v.Label != tt.title {
+				t.Fatalf("wrong returned bucket: %+v, want id %q and title %q", v.Bucket, tt.want, tt.title)
+			}
+			got, err := s.buckets.m.Get(tt.want)
+			if err != nil || got.Title != tt.title {
+				t.Fatalf("stored title = %q, error %v, want %q", got.Title, err, tt.title)
+			}
+		})
+	}
+	for _, tt := range []struct {
+		name, title, id string
+	}{
+		{"over 60 characters", strings.Repeat("日", 61), ""},
+		{"control character", "日本語\n", ""},
+		{"empty title without explicit id", "", ""},
+		{"blank title without explicit id", "  ", ""},
+		{"invalid explicit id", "日本語", "../bad"},
+		{"explicit collision", "日本語", "work"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if w := create(tt.title, tt.id, ""); w.Code != 400 {
+				t.Errorf("create invalid: %d %s", w.Code, w.Body)
+			}
+		})
+	}
+	if _, err := s.buckets.m.Get("bucket-7"); err == nil {
+		t.Fatal("invalid titles created a bucket")
+	}
+}
+
+func TestRenameBucketWithUnicodeTitle(t *testing.T) {
+	s := front(t, webEngines{}, "work:here")
+	h := http.HandlerFunc(s.handleBuckets)
+	rename := func(title string) *httptest.ResponseRecorder {
+		t.Helper()
+		body, err := json.Marshal(map[string]string{"title": title})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return do(t, h, "PATCH", "/api/buckets/work", string(body))
+	}
+	for _, title := range []string{strings.Repeat("日", 25), strings.Repeat("🙂", 60)} {
+		w := rename(title)
+		if w.Code != 200 {
+			t.Fatalf("rename: %d %s", w.Code, w.Body)
+		}
+		var v bucketView
+		if err := json.Unmarshal(w.Body.Bytes(), &v); err != nil {
+			t.Fatal(err)
+		}
+		if v.ID != "work" || v.Title != title || v.Label != title {
+			t.Fatalf("wrong renamed bucket: %+v", v.Bucket)
+		}
+	}
+	if w := rename(strings.Repeat("日", 61)); w.Code != 400 {
+		t.Errorf("overlong rename: %d %s", w.Code, w.Body)
+	}
+	b, err := s.buckets.m.Get("work")
+	if err != nil || b.Title != strings.Repeat("🙂", 60) {
+		t.Errorf("failed rename did not preserve the previous title: %q, %v", b.Title, err)
+	}
+}

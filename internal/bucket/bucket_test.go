@@ -120,3 +120,33 @@ func TestSettingsFile(t *testing.T) {
 		t.Errorf("bucket.json is\n%s\nwant\n%s", raw, want)
 	}
 }
+
+func TestValidateUnicodeTitleLength(t *testing.T) {
+	for _, tt := range []struct {
+		name, title string
+		wantErr     bool
+	}{
+		{"ASCII maximum", strings.Repeat("a", 60), false},
+		{"ASCII too long", strings.Repeat("a", 61), true},
+		{"CJK 25 characters", strings.Repeat("日", 25), false},
+		{"CJK maximum", strings.Repeat("日", 60), false},
+		{"CJK too long", strings.Repeat("日", 61), true},
+		{"emoji maximum", strings.Repeat("🙂", 60), false},
+		{"emoji too long", strings.Repeat("🙂", 61), true},
+		{"control character", "日本語\n", true},
+		{"empty optional title", "", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			b := work()
+			b.Title = tt.title
+			err := b.Validate()
+			if tt.wantErr {
+				if err == nil || !strings.Contains(err.Error(), "title") {
+					t.Errorf("Validate() = %v, want title error", err)
+				}
+			} else if err != nil {
+				t.Errorf("Validate() = %v", err)
+			}
+		})
+	}
+}
